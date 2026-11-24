@@ -120,7 +120,7 @@ function fmtLong(s) {
   return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(sec).padStart(2, "0");
 }
 function fbButtons(p) {
-  const d = esc(JSON.stringify({ keep: !!p.keep, kind: p.kind, score: p.score, title: p.title, evidence: p.evidence, reason: p.reason }));
+  const d = esc(JSON.stringify({ keep: !!p.keep, kind: p.kind, score: p.score, scale: p.scale || 10, title: p.title, evidence: p.evidence, reason: p.reason }));
   return p.keep
     ? `<button class="mini good" data-fb="like" data-pick="${d}">Good pick</button><button class="mini bad" data-fb="dislike" data-pick="${d}">Bad pick</button>`
     : `<button class="mini good" data-fb="like" data-pick="${d}">Missed one: this was good</button>`;
@@ -144,12 +144,13 @@ function reportHtml(r, id) {
     const kept = (mg.picks || []).filter((p) => p.keep);
     const skipped = (mg.picks || []).filter((p) => !p.keep);
     const row = (p) => `<div class="mom"><strong>${fmtLong(p.start)} &ndash; ${fmtLong(p.end)}</strong>
-      <span class="badge">${esc(p.score)}/10</span> <span class="muted small">${esc(p.kind)}</span>
+      <span class="badge">${esc(p.score)}/${esc(p.scale || 10)}</span> <span class="muted small">${esc(p.kind)}</span>
       ${p.title ? `<div><strong>${esc(p.title)}</strong></div>` : ""}
       <div class="muted small">${esc(p.reason)}</div>
+      ${p.keep && p.caption ? `<div class="small" style="margin-top:4px"><span class="muted">Caption:</span> ${esc(p.caption)}${(p.hashtags || []).length ? " " + esc(p.hashtags.join(" ")) : ""}</div>` : ""}
       ${p.evidence ? `<div class="small" style="margin-top:4px">&ldquo;${esc(p.evidence)}&rdquo;</div>` : ""}
       ${fbButtons(p)}</div>`;
-    mgHtml = `<div style="margin-bottom:12px"><strong class="small">Manager picks (${kept.length} to clip)</strong>${mg.taste ? ` <span class="muted small">&middot; using ${esc(mg.taste)} of your examples</span>` : ""}
+    mgHtml = `<div style="margin-bottom:12px"><strong class="small">Manager picks (${kept.length} to clip)</strong>${mg.taste ? ` <span class="muted small">&middot; using ${esc(mg.taste)} of your examples</span>` : ""}${mg.mode === "scan" ? ` <span class="muted small">&middot; read ${esc(mg.parts || 0)} parts of the transcript</span>` : ""}
       <button class="mini" data-rejudge="${esc(id)}">Re-judge with latest taste</button>
       ${kept.map(row).join("") || `<div class="muted small">The Manager found nothing worth clipping.</div>`}
       ${skipped.length ? `<details style="margin-top:6px"><summary class="muted small">${skipped.length} skipped</summary>${skipped.map(row).join("")}</details>` : ""}</div>`;
@@ -158,7 +159,8 @@ function reportHtml(r, id) {
   }
   return `<details class="rep" data-vid="${esc(id)}"><summary>View report</summary>
     <div class="muted small" style="margin:8px 0">Length ${fmtLong(r.duration_seconds)} &middot; speech text from ${esc(r.transcript_source)}
-      ${r.language ? " (" + esc(r.language) + ")" : ""} &middot; ${(r.loud_moments || []).length} loud moments</div>
+      ${r.language ? " (" + esc(r.language) + ")" : ""} &middot; ${(r.loud_moments || []).length} loud moments
+      &middot; ${({ full: "whole video read", captions: "whole video read (captions)", partial: "only part of the video read (speech service stopped early)" })[r.transcript_scope] || "speech read around loud moments only"}${(r.chat_spikes || []).length ? " &middot; chat replay used" : ""}</div>
     ${r.audio_note ? `<div class="muted small" style="margin-bottom:6px">${esc(r.audio_note)}</div>` : ""}
     ${r.audio_error ? `<div class="small" style="color:var(--bad);margin-bottom:8px">Audio listening problem: ${esc(r.audio_error)}</div>` : ""}
     ${r.transcript_error ? `<div class="small" style="color:var(--bad);margin-bottom:8px">Speech step problem: ${esc(r.transcript_error)}</div>` : ""}
@@ -345,7 +347,7 @@ function startPoll(creatorId) {
       const like = fb.dataset.fb === "like";
       fb.disabled = true;
       const verdictText = like ? (p.keep ? "good pick" : "this was a good moment and should have been picked") : "bad pick, nothing special";
-      const note = `Manager ${p.keep ? "picked" : "skipped"} a ${p.kind} moment (${p.score}/10). Title: ${p.title || "-"}. Evidence: "${p.evidence || ""}". Manager reason: ${p.reason || ""}. Owner says: ${verdictText}.`;
+      const note = `Manager ${p.keep ? "picked" : "skipped"} a ${p.kind} moment (${p.score}/${p.scale || 10}). Title: ${p.title || "-"}. Evidence: "${p.evidence || ""}". Manager reason: ${p.reason || ""}. Owner says: ${verdictText}.`;
       const { error } = await sb.from("examples").insert({
         kind: "pick", verdict: like ? "like" : "dislike", title: p.title || "", note, status: "learned", analysis: { summary: note },
       });
@@ -562,8 +564,22 @@ async function teachView() {
       <button class="btn" id="tadd">Add example</button>
       <div class="muted small" id="tmsg" style="margin-top:8px"></div>
     </div>
+    <h2>Focus for now</h2>
+    <div class="card">
+      <p class="muted small" style="margin-top:0">Extra direction the Manager follows on every video, for example: clutch fights and rage moments only, or: funny fails, skip long setup. Leave it empty for no extra direction.</p>
+      <textarea id="focus" placeholder="e.g. rage moments and clutch plays, skip talking about settings"></textarea>
+      <button class="btn" id="focussave">Save focus</button>
+    </div>
     <h2>What the Manager has learned</h2><div id="pb"></div>
     <h2>Your examples</h2><div id="exlist"><p class="muted">Loading...</p></div>`, "teach");
+  sb.from("settings").select("value").eq("key", "manager_focus").maybeSingle().then(({ data }) => {
+    const box = document.getElementById("focus");
+    if (box && data) box.value = data.value || "";
+  });
+  document.getElementById("focussave").onclick = async () => {
+    const { error } = await sb.from("settings").upsert([{ key: "manager_focus", value: document.getElementById("focus").value.trim(), updated_at: new Date().toISOString() }]);
+    toast(error ? error.message : "Saved. Tap \"Re-judge with latest taste\" on a video to use it.");
+  };
   document.getElementById("tadd").onclick = async () => {
     const k = TEACH_KINDS.find((x) => x.v === document.getElementById("tk").value);
     const file = document.getElementById("tf").files[0];
