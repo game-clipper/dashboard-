@@ -75,6 +75,9 @@
   .ex img { max-width: 100%; max-height: 160px; border-radius: 10px; margin-top: 8px; display: block; }
   .pb { white-space: pre-wrap; font-size: 14px; }
   input[type=file] { padding: 10px; }
+  .sh video { width: 100%; max-width: 320px; aspect-ratio: 9/16; background: #000; border-radius: 12px; display: block; margin: 8px 0; }
+  .sh img.chk { width: 100%; border-radius: 10px; margin-top: 8px; }
+  .sh.used { opacity: .6; }
 </style>
 </head>
 <body>
@@ -125,6 +128,108 @@ function fbButtons(p) {
     ? `<button class="mini good" data-fb="like" data-pick="${d}">Good pick</button><button class="mini bad" data-fb="dislike" data-pick="${d}">Bad pick</button>`
     : `<button class="mini good" data-fb="like" data-pick="${d}">Missed one: this was good</button>`;
 }
+
+/* ---------- shorts (finished clips from the Editor) ---------- */
+const urlCache = new Map();
+async function signedUrls(paths) {
+  const now = Date.now(), need = paths.filter((x) => x && !(urlCache.get(x) && urlCache.get(x).exp > now));
+  if (need.length) {
+    const { data } = await sb.storage.from("shorts").createSignedUrls(need, 3600);
+    (data || []).forEach((d) => { if (d.signedUrl) urlCache.set(d.path, { url: d.signedUrl, exp: now + 50 * 60 * 1000 }); });
+  }
+  return (p) => (urlCache.get(p) || {}).url || "";
+}
+async function removeShorts(column, value) {
+  const { data } = await sb.from("shorts").select("id,file_path,thumb_path,check_path").eq(column, value);
+  const paths = (data || []).flatMap((r) => [r.file_path, r.thumb_path, r.check_path]).filter(Boolean);
+  if (paths.length) await sb.storage.from("shorts").remove(paths);
+  const { error } = await sb.from("shorts").delete().eq(column, value);
+  return error;
+}
+const STATUS_TXT = { queued: ["waiting to be cut", "warn"], cutting: ["cutting...", "warn"], ready: ["ready", "good"], rejected: ["skipped: weak on screen", "bad"], error: ["problem", "bad"] };
+function shortCard(x, u) {
+  const st = STATUS_TXT[x.status] || [x.status, ""];
+  const tags = x.hashtags ? " " + x.hashtags : "";
+  const media = x.status === "ready" && x.file_path
+    ? `<video controls playsinline preload="none" ${x.thumb_path ? `poster="${esc(u(x.thumb_path))}"` : ""} src="${esc(u(x.file_path))}"></video>` : "";
+  const w = x.watch || {};
+  return `<div class="card sh${x.used ? " used" : ""}" data-sid="${esc(x.id)}">
+    <div class="row"><strong>${esc(x.title || "Clip")}</strong>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${badge(st[0], st[1])}${x.score ? badge(x.score + "/100") : ""}${x.used ? badge("used", "good") : ""}</span></div>
+    <div class="muted small">${esc(x.kind || "")} &middot; ${fmtLong(x.start_seconds)} &ndash; ${fmtLong(x.end_seconds)}${x.seconds ? " &middot; " + esc(x.seconds) + " s" : ""}</div>
+    ${media}
+    ${x.status === "rejected" ? `<div class="small">${esc(x.reason || "")}</div>` : ""}
+    ${x.status === "error" ? `<div class="small" style="color:var(--bad)">${esc(x.error || "")}</div>` : ""}
+    ${x.status === "ready" && w.seen ? `<div class="muted small">Frames showed: ${esc(w.seen)} (action ${esc(w.action)}/10)</div>` : ""}
+    ${x.status === "ready" && x.style && x.style.facecam ? `<div class="muted small">${esc(x.style.layout)} layout &middot; ${esc(x.style.captions)} caption lines &middot; ${esc(x.style.punch_ins)} zoom-ins &middot; facecam ${esc(x.style.facecam)}${x.style.caption_error ? " &middot; captions: " + esc(x.style.caption_error) : ""}</div>` : ""}
+    <div>
+      ${x.status === "ready" ? `<button class="mini" data-copy="${esc(x.title || "")}">Copy title</button>
+        <button class="mini" data-copy="${esc((x.caption || "") + tags)}">Copy caption + hashtags</button>
+        <a class="mini" style="text-decoration:none;display:inline-block" href="${esc(u(x.file_path))}" download="${esc((x.title || "clip").replace(/[^\w ]+/g, "").trim() || "clip")}.mp4" target="_blank" rel="noopener">Download</a>
+        <button class="mini ${x.used ? "" : "good"}" data-used="${esc(x.id)}" data-val="${x.used ? "0" : "1"}">${x.used ? "Mark not used" : "Mark as used"}</button>` : ""}
+      ${x.status === "error" ? `<button class="mini" data-retry="${esc(x.id)}">Try again</button>` : ""}
+      ${x.status === "rejected" ? `<button class="mini" data-force="${esc(x.id)}">Cut anyway</button>` : ""}
+      <button class="mini bad" data-shdel="${esc(x.id)}">Remove</button>
+    </div>
+    ${x.status === "ready" && x.check_path ? `<details><summary class="muted small">Check frames</summary><img class="chk" loading="lazy" src="${esc(u(x.check_path))}" alt=""></details>` : ""}
+  </div>`;
+}
+let shortSig = "";
+async function refreshShorts(creatorId, force) {
+  const box = document.getElementById("shorts");
+  if (!box) return;
+  const { data, error } = await sb.from("shorts").select("*").eq("creator_id", creatorId).order("created_at", { ascending: false });
+  if (error) { if (force) box.innerHTML = `<div class="empty">Clips are not set up yet (run the new SQL).</div>`; return; }
+  const sig = data.map((x) => [x.id, x.status, x.used, x.error, x.file_path].join("~")).join("|");
+  if (!force && sig === shortSig) return;
+  const playing = [...box.querySelectorAll("video")].some((v) => !v.paused && !v.ended);
+  if (playing && !force) return;  // never interrupt a clip that is playing
+  shortSig = sig;
+  const u = await signedUrls(data.flatMap((x) => [x.file_path, x.thumb_path, x.check_path]));
+  const open = [...box.querySelectorAll("details[open]")].map((d) => d.closest("[data-sid]").dataset.sid);
+  box.innerHTML = data.map((x) => shortCard(x, u)).join("") || `<div class="empty">No clips yet. When the Manager keeps a moment, the Editor cuts it here.</div>`;
+  box.querySelectorAll("details").forEach((d) => { if (open.includes(d.closest("[data-sid]").dataset.sid)) d.open = true; });
+}
+async function shortsClick(e, creatorId) {
+  const cp = e.target.closest("button[data-copy]");
+  if (cp) {
+    try { await navigator.clipboard.writeText(cp.dataset.copy); toast("Copied"); } catch { toast("Could not copy. Press and hold the text instead."); }
+    return true;
+  }
+  const us = e.target.closest("button[data-used]");
+  if (us) {
+    const on = us.dataset.val === "1";
+    const { error } = await sb.from("shorts").update({ used: on, used_at: on ? new Date().toISOString() : null }).eq("id", us.dataset.used);
+    toast(error ? error.message : (on ? "Marked as used. It is deleted after 30 days." : "Marked as not used"));
+    refreshShorts(creatorId, true); return true;
+  }
+  const rt = e.target.closest("button[data-retry],button[data-force]");
+  if (rt) {
+    const id = rt.dataset.retry || rt.dataset.force;
+    let patch = { status: "queued", error: null };
+    if (rt.dataset.force) {
+      const { data: r } = await sb.from("shorts").select("style").eq("id", id).single();
+      patch.style = { ...((r && r.style) || {}), force: true };
+    }
+    const { error } = await sb.from("shorts").update(patch).eq("id", id);
+    toast(error ? error.message : "Queued again");
+    refreshShorts(creatorId, true); return true;
+  }
+  const dl = e.target.closest("button[data-shdel]");
+  if (dl) {
+    if (!confirm("Remove this clip and its files?")) return true;
+    dl.disabled = true;
+    const err = await removeShorts("id", dl.dataset.shdel);
+    toast(err ? err.message : "Removed");
+    refreshShorts(creatorId, true); return true;
+  }
+  return false;
+}
+function makeClipButton(p, vid) {
+  if (p.start == null || p.end == null) return "";
+  return `<button class="mini" data-mk="${esc(JSON.stringify({ vid, start: p.start, end: p.end, title: p.title || "", caption: p.caption || "", hashtags: (p.hashtags || []).join(" "), kind: p.kind || "", score: p.score || null, evidence: p.evidence || "", reason: p.reason || "" }))}">Make clip</button>`;
+}
+
 function reportHtml(r, id) {
   if (!r) return "";
   const moms = (r.loud_moments || []).map((m) => `
@@ -149,7 +254,7 @@ function reportHtml(r, id) {
       <div class="muted small">${esc(p.reason)}</div>
       ${p.keep && p.caption ? `<div class="small" style="margin-top:4px"><span class="muted">Caption:</span> ${esc(p.caption)}${(p.hashtags || []).length ? " " + esc(p.hashtags.join(" ")) : ""}</div>` : ""}
       ${p.evidence ? `<div class="small" style="margin-top:4px">&ldquo;${esc(p.evidence)}&rdquo;</div>` : ""}
-      ${fbButtons(p)}</div>`;
+      ${fbButtons(p)}${makeClipButton(p, id)}</div>`;
     mgHtml = `<div style="margin-bottom:12px"><strong class="small">Manager picks (${kept.length} to clip)</strong>${mg.taste ? ` <span class="muted small">&middot; using ${esc(mg.taste)} of your examples</span>` : ""}${mg.mode === "scan" ? ` <span class="muted small">&middot; read ${esc(mg.parts || 0)} parts of the transcript</span>` : ""}
       <button class="mini" data-rejudge="${esc(id)}">Re-judge with latest taste</button>
       ${kept.map(row).join("") || `<div class="muted small">The Manager found nothing worth clipping.</div>`}
@@ -273,6 +378,7 @@ async function creatorsView() {
     if (!confirm(msg)) return;
     b.disabled = true;
     const id = b.dataset.crdel;
+    await removeShorts("creator_id", id);
     for (const table of ["posts", "clips", "source_videos", "creators"]) {  // children first, so nothing blocks the delete
       const { error } = await sb.from(table).delete().eq(table === "creators" ? "id" : "creator_id", id);
       if (error) { b.disabled = false; return toast(error.message); }
@@ -340,7 +446,23 @@ function startPoll(creatorId) {
   stopPoll(); lastSig = "";
   const box = document.getElementById("vids");
   if (!box) return;
+  const shorts = document.getElementById("shorts");
+  if (shorts) { shortSig = ""; shorts.addEventListener("click", (e) => shortsClick(e, creatorId)); refreshShorts(creatorId, true); }
   box.addEventListener("click", async (e) => {
+    const mk = e.target.closest("button[data-mk]");
+    if (mk) {
+      let p; try { p = JSON.parse(mk.dataset.mk); } catch { return; }
+      mk.disabled = true;
+      const { data: ex } = await sb.from("shorts").select("id,start_seconds").eq("source_video_id", p.vid);
+      if ((ex || []).some((h) => Math.abs(Number(h.start_seconds) - p.start) < 4)) { mk.disabled = false; return toast("A clip for this moment already exists"); }
+      const { error } = await sb.from("shorts").insert({
+        source_video_id: p.vid, creator_id: creatorId, status: "queued", title: p.title, caption: p.caption, hashtags: p.hashtags,
+        kind: p.kind, score: p.score, start_seconds: p.start, end_seconds: p.end, evidence: p.evidence, reason: p.reason, style: { force: true } });
+      if (error) { mk.disabled = false; return toast(error.message); }
+      mk.textContent = "Queued";
+      toast("The Editor will cut it. It shows under Shorts.");
+      return refreshShorts(creatorId, true);
+    }
     const fb = e.target.closest("button[data-fb]");
     if (fb) {
       let p; try { p = JSON.parse(fb.dataset.pick); } catch { return; }
@@ -374,12 +496,13 @@ function startPoll(creatorId) {
       : "Remove this video and its report? Clips made from it will be removed too.";
     if (!confirm(msg)) return;
     btn.disabled = true;
+    await removeShorts("source_video_id", btn.dataset.del);
     const { error } = await sb.from("source_videos").delete().eq("id", btn.dataset.del);
     if (error) { btn.disabled = false; return toast(error.message); }
     toast(working ? "Cancelled and removed" : "Removed");
     refreshVideos(creatorId, true);
   });
-  pollTimer = setInterval(() => refreshVideos(creatorId, false), 4000);
+  pollTimer = setInterval(() => { refreshVideos(creatorId, false); refreshShorts(creatorId, false); }, 4000);
 }
 
 /* ---------- creator page ---------- */
@@ -454,6 +577,16 @@ async function creatorView(id) {
       <button class="btn" id="addv">Add and queue</button>
     </details>
 
+    <h2>Shorts</h2>
+    <div id="shorts"><p class="muted small">Loading...</p></div>
+    <div class="card">
+      <strong class="small">Facecam position</strong>
+      <p class="muted small" style="margin:4px 0 0">Leave empty and the AI finds the facecam by looking at the frames. To set it yourself type <em>x,y,w,h</em> as fractions of the screen (top-right cam: 0.78,0.14,0.22,0.30), or <em>none</em> if this creator has no facecam.</p>
+      <p class="muted small" id="camauto" style="margin:4px 0 0"></p>
+      <input id="camset" placeholder="empty = automatic" autocapitalize="none">
+      <button class="btn ghost" id="camsave">Save facecam</button>
+    </div>
+
     <h2>Approved clips</h2>
     ${approvedHtml}
 
@@ -466,6 +599,19 @@ async function creatorView(id) {
 
   document.getElementById("ps").value = cr.permission_status;
   startPoll(id);
+  sb.from("settings").select("key,value").in("key", ["facecam:" + id, "facecam_auto:" + id]).then(({ data }) => {
+    const m = {}; (data || []).forEach((r) => { m[r.key] = r.value; });
+    const a = document.getElementById("camauto"), i = document.getElementById("camset");
+    if (!a || !i) return;
+    i.value = m["facecam:" + id] || "";
+    a.textContent = m["facecam_auto:" + id] ? "Found automatically: " + (m["facecam_auto:" + id] === "none" ? "no facecam" : m["facecam_auto:" + id]) : "Not detected yet.";
+  });
+  document.getElementById("camsave").onclick = async () => {
+    const v = document.getElementById("camset").value.trim().toLowerCase();
+    if (v && v !== "none" && !/^\s*[\d.]+\s*(,\s*[\d.]+\s*){3}$/.test(v)) return toast("Type four numbers like 0.78,0.14,0.22,0.30, or none, or leave it empty");
+    const { error } = await sb.from("settings").upsert([{ key: "facecam:" + id, value: v, updated_at: new Date().toISOString() }]);
+    toast(error ? error.message : "Saved. New clips will use it.");
+  };
   document.getElementById("save").onclick = async () => {
     const { error } = await sb.from("creators").update({
       permission_status: document.getElementById("ps").value,
@@ -489,6 +635,7 @@ async function creatorView(id) {
   };
   document.getElementById("del").onclick = async () => {
     if (!confirm("Delete " + cr.name + " and all clips, scores and posts? This cannot be undone.")) return;
+    await removeShorts("creator_id", id);
     const { error } = await sb.from("creators").delete().eq("id", id);
     if (error) return toast(error.message);
     toast("Deleted");
@@ -570,6 +717,29 @@ async function teachView() {
       <textarea id="focus" placeholder="e.g. rage moments and clutch plays, skip talking about settings"></textarea>
       <button class="btn" id="focussave">Save focus</button>
     </div>
+
+    <h2>Editor</h2>
+    <div class="card">
+      <label>Cut clips automatically for every pick the Manager keeps</label>
+      <select id="autoedit"><option value="on">On</option><option value="off">Off (use "Make clip" by hand)</option></select>
+      <button class="btn ghost" id="autosave">Save</button>
+    </div>
+    <div class="card">
+      <strong class="small">Sound effects and meme images</strong>
+      <p class="muted small" style="margin:4px 0 0">Your own files only. Sound effects: name them with a word like impact, whoosh or funny so the Editor knows where to use them. Memes are shown for about a second at funny moments. Up to 20 MB each.</p>
+      <label>Type</label>
+      <select id="libkind"><option value="sfx">Sound effect (audio)</option><option value="memes">Meme image</option></select>
+      <input id="libfile" type="file" accept="audio/*,image/*">
+      <button class="btn ghost" id="libadd">Upload</button>
+      <div id="liblist" style="margin-top:10px"></div>
+    </div>
+    <div class="card">
+      <strong class="small">Learning from trending clips</strong>
+      <div id="studybox" class="muted small" style="margin-top:6px">Loading...</div>
+      <label>Add trending clip links to study (one per line)</label>
+      <textarea id="studylinks" placeholder="https://kick.com/..." style="min-height:70px"></textarea>
+      <button class="btn ghost" id="studyadd">Add to study list</button>
+    </div>
     <h2>What the Manager has learned</h2><div id="pb"></div>
     <h2>Your examples</h2><div id="exlist"><p class="muted">Loading...</p></div>`, "teach");
   sb.from("settings").select("value").eq("key", "manager_focus").maybeSingle().then(({ data }) => {
@@ -579,6 +749,67 @@ async function teachView() {
   document.getElementById("focussave").onclick = async () => {
     const { error } = await sb.from("settings").upsert([{ key: "manager_focus", value: document.getElementById("focus").value.trim(), updated_at: new Date().toISOString() }]);
     toast(error ? error.message : "Saved. Tap \"Re-judge with latest taste\" on a video to use it.");
+  };
+
+  /* ----- Editor settings on this page ----- */
+  const loadEditor = async () => { try {
+    const [st, lib, sty] = await Promise.all([
+      sb.from("settings").select("key,value").in("key", ["auto_edit", "style_profile"]),
+      Promise.all(["sfx", "memes"].map((d) => sb.storage.from("library").list(d, { limit: 100 }))),
+      sb.from("study").select("id,title,platform,status,error,created_at,result").order("created_at", { ascending: false }).limit(8),
+    ]);
+    const m = {}; (st.data || []).forEach((r) => { m[r.key] = r.value; });
+    const ae = document.getElementById("autoedit"); if (ae) ae.value = (m.auto_edit || "on").toLowerCase() === "off" ? "off" : "on";
+    const ll = document.getElementById("liblist");
+    if (ll) {
+      const items = ["sfx", "memes"].flatMap((d, i) => ((lib[i].data || []).filter((f) => f.id).map((f) => ({ d, name: f.name }))));
+      ll.innerHTML = items.map((f) => `<div class="row small" style="margin-top:6px"><span>${f.d === "sfx" ? "Sound" : "Meme"}: ${esc(f.name)}</span><button class="mini bad" data-libdel="${esc(f.d + "/" + f.name)}">Remove</button></div>`).join("") || `<div class="muted small">Nothing uploaded. The Editor still works without them.</div>`;
+    }
+    const sb_ = document.getElementById("studybox");
+    if (sb_) {
+      let prof = {}; try { prof = JSON.parse(m.style_profile || "{}"); } catch {}
+      const ap = prof.apply || {};
+      const done = (sty.data || []).filter((x) => x.status === "done").length;
+      const recent = (sty.data || []).map((x) => `<div class="small" style="margin-top:4px">${badge(x.status, x.status === "done" ? "good" : x.status === "error" ? "bad" : "warn")} ${esc(x.platform || "")} ${esc((x.title || "").slice(0, 60))}${x.error ? ` <span style="color:var(--bad)">${esc(x.error.slice(0, 80))}</span>` : ""}</div>`).join("");
+      sb_.innerHTML = (prof.based_on
+        ? `Learned from ${esc(prof.based_on)} trending shorts: captions ${esc(ap.caption_words)} words at a time, about ${esc(ap.punch_ins_per_10s)} zoom-ins and ${esc(ap.sfx_per_10s)} sound effects per 10 seconds. New clips use this.`
+        : `Not enough studied yet (needs 3 edited shorts). ${done} studied so far.`) + recent;
+    }
+  } catch (err) { const b = document.getElementById("studybox"); if (b) b.textContent = "Editor settings could not load (run the new SQL first)."; } };
+  loadEditor();
+  document.getElementById("autosave").onclick = async () => {
+    const { error } = await sb.from("settings").upsert([{ key: "auto_edit", value: document.getElementById("autoedit").value, updated_at: new Date().toISOString() }]);
+    toast(error ? error.message : "Saved");
+  };
+  document.getElementById("libadd").onclick = async () => {
+    const f = document.getElementById("libfile").files[0], kind = document.getElementById("libkind").value;
+    if (!f) return toast("Choose a file");
+    if (f.size > 20 * 1024 * 1024) return toast("Over 20 MB. Use a smaller file.");
+    if (kind === "sfx" && !(f.type || "").startsWith("audio/")) return toast("A sound effect must be an audio file");
+    if (kind === "memes" && !(f.type || "").startsWith("image/")) return toast("A meme must be an image");
+    const clean = f.name.replace(/[^\w.\- ]+/g, "").replace(/\s+/g, "_") || "file";
+    const { error } = await sb.storage.from("library").upload(kind + "/" + clean, f, { contentType: f.type || undefined, upsert: true });
+    if (error) return toast(error.message);
+    document.getElementById("libfile").value = "";
+    toast("Uploaded. The Editor picks it up within 10 minutes.");
+    loadEditor();
+  };
+  document.getElementById("liblist").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-libdel]");
+    if (!b) return;
+    const { error } = await sb.storage.from("library").remove([b.dataset.libdel]);
+    toast(error ? error.message : "Removed");
+    loadEditor();
+  });
+  document.getElementById("studyadd").onclick = async () => {
+    const links = document.getElementById("studylinks").value.split(/\s+/).map((x) => x.trim()).filter(Boolean);
+    if (!links.length) return toast("Paste at least one link");
+    if (links.some((x) => !isUrl(x))) return toast("Every link must start with http");
+    const { error } = await sb.from("study").upsert(links.map((u) => ({ url: u, status: "queued", platform: /kick\.com/.test(u) ? "kick" : /twitch\.tv/.test(u) ? "twitch" : "youtube" })), { onConflict: "url", ignoreDuplicates: true });
+    if (error) return toast(error.message);
+    document.getElementById("studylinks").value = "";
+    toast("Added. It is studied within a few minutes.");
+    loadEditor();
   };
   document.getElementById("tadd").onclick = async () => {
     const k = TEACH_KINDS.find((x) => x.v === document.getElementById("tk").value);
